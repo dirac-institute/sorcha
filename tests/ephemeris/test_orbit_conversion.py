@@ -279,7 +279,7 @@ def test_orbit_conversion_realdata():
 
 
 def test_halley_safe_detached_orbit():
-    # issue #1218: a detached orbit where the Halley step left the bracket and the solver did not converge
+    # a detached orbit where the Halley step left the bracket and the solver did not converge
     from sorcha.ephemeris.orbit_conversion_utilities import halley_safe, root_function, universal_cartesian
 
     mu = 0.00029591220828411951  # au^3 / day^2
