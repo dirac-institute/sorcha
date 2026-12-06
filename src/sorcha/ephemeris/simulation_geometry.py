@@ -1,4 +1,3 @@
-import healpy as hp
 import numpy as np
 from sorcha.ephemeris.simulation_constants import (
     RADIUS_EARTH_KM,
@@ -111,6 +110,11 @@ def get_hp_neighbors(ra_c, dec_c, search_radius, nside=32, nested=True):
     res: list
         List of healpix pixels
     """
+    # healpy is imported here, not at module level: its package import also
+    # loads matplotlib and astropy.coordinates (about 0.5 s), which callers
+    # that never use the healpix lookups should not pay for.
+    import healpy as hp
+
     sr = search_radius * np.pi / 180.0
     phi_c = ra_c * np.pi / 180.0
     theta_c = np.pi / 2.0 - dec_c * np.pi / 180.0
