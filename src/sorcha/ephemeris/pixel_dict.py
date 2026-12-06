@@ -1,5 +1,4 @@
 import numpy as np
-import healpy as hp
 import numba
 
 from collections import defaultdict
@@ -263,6 +262,10 @@ class PixelDict:
         """
         Computes the healpix pixels traversed by all the objects during between times tm and tp
         """
+        # healpy is imported here, not at module level; see
+        # simulation_geometry.get_hp_neighbors for why.
+        import healpy as hp
+
         # These don't need to be recomputed, if the interval stays the same
         Lm, L0, Lp = self.get_interp_factors(self.tm, self.t0, self.tp, self.n_sub_intervals)
 
