@@ -18,6 +18,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import logging
+import math
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -31,6 +32,193 @@ sin = np.sin
 cos = np.cos
 
 logger = logging.getLogger(__name__)
+
+
+@njit(cache=True)
+def _apply_footprint_numba(
+    ra_deg,
+    dec_deg,
+    field_ra_deg,
+    field_dec_deg,
+    field_rot_deg,
+    has_rot,
+    corners_x,
+    corners_y,
+    corner_offsets,
+    centers_x,
+    centers_y,
+    r2_arr,
+    true_areas,
+    cell_offsets,
+    cell_dets,
+    xmin,
+    xmax,
+    ymin,
+    ymax,
+    inv_dx,
+    inv_dy,
+    nx,
+    ny,
+    eps,
+    use_edge_thresh,
+    edge_thresh_rad,
+):
+    n_pts = ra_deg.shape[0]
+    n_det = centers_x.shape[0]
+    hit_det = np.full(n_pts, -1, dtype=np.int32)
+    counts = np.zeros(n_det, dtype=np.int64)
+    has_overlap = False
+    deg2rad_c = math.pi / 180.0
+
+    for i in range(n_pts):
+        ra_i = ra_deg[i] * deg2rad_c
+        dec_i = dec_deg[i] * deg2rad_c
+        cra = math.cos(ra_i)
+        sra = math.sin(ra_i)
+        cdec = math.cos(dec_i)
+        sdec = math.sin(dec_i)
+        ox = cra * cdec
+        oy = sra * cdec
+        oz = sdec
+
+        fra_i = field_ra_deg[i] * deg2rad_c
+        fdec_i = field_dec_deg[i] * deg2rad_c
+        cfra = math.cos(fra_i)
+        sfra = math.sin(fra_i)
+        cfdec = math.cos(fdec_i)
+        sfdec = math.sin(fdec_i)
+        fx = cfra * cfdec
+        fy = sfra * cfdec
+        fz = sfdec
+
+        fnx = math.sqrt(fy * fy + fx * fx)
+        if fnx == 0.0:
+            continue
+        fxx = -fy / fnx
+        fxy = fx / fnx
+
+        fyx = -fz * fxy
+        fyy = fz * fxx
+        fyz = fx * fxy - fy * fxx
+        fny = math.sqrt(fyx * fyx + fyy * fyy + fyz * fyz)
+        if fny == 0.0:
+            continue
+        fyx /= fny
+        fyy /= fny
+        fyz /= fny
+
+        denom = fx * ox + fy * oy + fz * oz
+        if denom == 0.0:
+            continue
+        k = 1.0 / denom
+        dx_o = ox * k - fx
+        dy_o = oy * k - fy
+        dz_o = oz * k - fz
+
+        tx = dx_o * fxx + dy_o * fxy
+        ty = dx_o * fyx + dy_o * fyy + dz_o * fyz
+
+        if has_rot:
+            rot_i = field_rot_deg[i] * deg2rad_c
+            crot = math.cos(rot_i)
+            srot = math.sin(rot_i)
+            px = tx * crot - ty * srot
+            py = tx * srot + ty * crot
+        else:
+            px = tx
+            py = ty
+
+        if not (xmin <= px < xmax and ymin <= py < ymax):
+            continue
+        ix = int((px - xmin) * inv_dx)
+        iy = int((py - ymin) * inv_dy)
+        if ix < 0 or ix >= nx or iy < 0 or iy >= ny:
+            continue
+
+        cell = iy * nx + ix
+        cs = cell_offsets[cell]
+        ce = cell_offsets[cell + 1]
+
+        for c_idx in range(cs, ce):
+            d = cell_dets[c_idx]
+            ddx = px - centers_x[d]
+            ddy = py - centers_y[d]
+            if ddx * ddx + ddy * ddy > r2_arr[d]:
+                continue
+
+            c0 = corner_offsets[d]
+            c1 = corner_offsets[d + 1]
+            area_sum = 0.0
+            prev_x = corners_x[c1 - 1] - px
+            prev_y = corners_y[c1 - 1] - py
+            for c in range(c0, c1):
+                cur_x = corners_x[c] - px
+                cur_y = corners_y[c] - py
+                area_sum += abs(cur_x * prev_y - cur_y * prev_x)
+                prev_x = cur_x
+                prev_y = cur_y
+
+            if abs(0.5 * area_sum - true_areas[d]) > eps:
+                continue
+
+            if use_edge_thresh:
+                too_close = False
+                for c in range(c0, c1):
+                    cn = c + 1 if c + 1 < c1 else c0
+                    x0 = corners_x[c]
+                    y0 = corners_y[c]
+                    x1 = corners_x[cn]
+                    y1 = corners_y[cn]
+                    ex = x1 - x0
+                    ey = y1 - y0
+                    len_sq = ex * ex + ey * ey
+                    if len_sq == 0.0:
+                        dist = math.sqrt((px - x0) * (px - x0) + (py - y0) * (py - y0))
+                    else:
+                        t = ((px - x0) * ex + (py - y0) * ey) / len_sq
+                        if t < 0.0:
+                            t = 0.0
+                        elif t > 1.0:
+                            t = 1.0
+                        proj_x = x0 + ex * t
+                        proj_y = y0 + ey * t
+                        dist = math.sqrt((px - proj_x) * (px - proj_x) + (py - proj_y) * (py - proj_y))
+                    if not (dist > edge_thresh_rad):
+                        too_close = True
+                        break
+                if too_close:
+                    continue
+
+            if hit_det[i] != -1:
+                has_overlap = True
+                break
+            hit_det[i] = d
+            counts[d] += 1
+
+        if has_overlap:
+            break
+
+    if has_overlap:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), True
+
+    # Counting-sort by detector index to preserve exact (detector_idx, point_idx) ordering
+    offsets = np.empty(n_det, dtype=np.int64)
+    total = 0
+    for d in range(n_det):
+        offsets[d] = total
+        total += counts[d]
+
+    out_detected = np.empty(total, dtype=np.int64)
+    out_det_id = np.empty(total, dtype=np.int64)
+    for i in range(n_pts):
+        d = hit_det[i]
+        if d != -1:
+            pos = offsets[d]
+            out_detected[pos] = i
+            out_det_id[pos] = d
+            offsets[d] = pos + 1
+
+    return out_detected, out_det_id, False
 
 
 def distToSegment(points, x0, y0, x1, y1):
@@ -590,6 +778,112 @@ class Footprint:
         for i in range(self.N):
             self.detectors[i].sortCorners()
 
+        self._packed_grid = None
+
+    def _detector_signature(self):
+        return tuple((id(d), d.units, float(d.centerx), float(d.centery)) for d in self.detectors)
+
+    def _build_packed_grid(self, sig, nx=32, ny=32):
+        """Precompute contiguous detector geometry and a 2D spatial grid for fast lookup."""
+        n_det = len(self.detectors)
+        if n_det == 0:
+            return None
+        for det in self.detectors:
+            if det.units not in ("radians", "rad"):
+                return None
+
+        corner_offsets = np.empty(n_det + 1, dtype=np.int32)
+        corner_offsets[0] = 0
+        for i, det in enumerate(self.detectors):
+            corner_offsets[i + 1] = corner_offsets[i] + len(det.x)
+
+        total_corners = int(corner_offsets[-1])
+        corners_x = np.empty(total_corners, dtype=np.float64)
+        corners_y = np.empty(total_corners, dtype=np.float64)
+        centers_x = np.empty(n_det, dtype=np.float64)
+        centers_y = np.empty(n_det, dtype=np.float64)
+        r2_arr = np.empty(n_det, dtype=np.float64)
+        true_areas = np.empty(n_det, dtype=np.float64)
+
+        xmin = math.inf
+        xmax = -math.inf
+        ymin = math.inf
+        ymax = -math.inf
+
+        for i, det in enumerate(self.detectors):
+            c0 = corner_offsets[i]
+            c1 = corner_offsets[i + 1]
+            corners_x[c0:c1] = det.x
+            corners_y[c0:c1] = det.y
+            cx = float(det.centerx)
+            cy = float(det.centery)
+            centers_x[i] = cx
+            centers_y[i] = cy
+            r2 = float(np.max((det.x - cx) ** 2 + (det.y - cy) ** 2))
+            r2_arr[i] = r2
+            true_areas[i] = float(det.trueArea())
+            r = math.sqrt(r2)
+            if cx - r < xmin:
+                xmin = cx - r
+            if cx + r > xmax:
+                xmax = cx + r
+            if cy - r < ymin:
+                ymin = cy - r
+            if cy + r > ymax:
+                ymax = cy + r
+
+        pad = 1e-9
+        xmin -= pad
+        xmax += pad
+        ymin -= pad
+        ymax += pad
+        inv_dx = nx / (xmax - xmin)
+        inv_dy = ny / (ymax - ymin)
+
+        cells = [[] for _ in range(nx * ny)]
+        for i in range(n_det):
+            r = math.sqrt(r2_arr[i])
+            ix0 = max(0, int((centers_x[i] - r - xmin) * inv_dx))
+            ix1 = min(nx - 1, int((centers_x[i] + r - xmin) * inv_dx))
+            iy0 = max(0, int((centers_y[i] - r - ymin) * inv_dy))
+            iy1 = min(ny - 1, int((centers_y[i] + r - ymin) * inv_dy))
+            for iy in range(iy0, iy1 + 1):
+                row_off = iy * nx
+                for ix in range(ix0, ix1 + 1):
+                    cells[row_off + ix].append(i)
+
+        cell_offsets = np.empty(nx * ny + 1, dtype=np.int32)
+        cell_offsets[0] = 0
+        for c_i, c_list in enumerate(cells):
+            cell_offsets[c_i + 1] = cell_offsets[c_i] + len(c_list)
+        cell_dets = np.empty(int(cell_offsets[-1]), dtype=np.int32)
+        pos = 0
+        for c_list in cells:
+            for d in c_list:
+                cell_dets[pos] = d
+                pos += 1
+
+        return (
+            sig,
+            corners_x,
+            corners_y,
+            corner_offsets,
+            centers_x,
+            centers_y,
+            r2_arr,
+            true_areas,
+            cell_offsets,
+            cell_dets,
+            xmin,
+            xmax,
+            ymin,
+            ymax,
+            inv_dx,
+            inv_dy,
+            nx,
+            ny,
+        )
+
     def plot(self, theta=0.0, color="gray", units="rad", annotate=False):
         """
         Plots the footprint. Currently not on the focal plane, just the sky
@@ -675,23 +969,82 @@ class Footprint:
 
         """
 
-        # convert detections to xyz on unit sphere
-        ra = deg2rad(field_df[ra_name])
-        dec = deg2rad(field_df[dec_name])
+        ra_deg = np.asarray(field_df[ra_name], dtype=np.float64)
+        dec_deg = np.asarray(field_df[dec_name], dtype=np.float64)
+        fieldra_deg = np.asarray(field_df[ra_name_field], dtype=np.float64)
+        fielddec_deg = np.asarray(field_df[dec_name_field], dtype=np.float64)
 
-        # convert field pointings to xyz on unit sphere
-        fieldra = deg2rad(field_df[ra_name_field])
-        fielddec = deg2rad(field_df[dec_name_field])
-
-        if rot_name_field in field_df:
-            rotSkyPos = np.deg2rad(field_df[rot_name_field])
+        has_rot = rot_name_field in field_df
+        if has_rot:
+            rot_deg = np.asarray(field_df[rot_name_field], dtype=np.float64)
         else:
-            rotSkyPos = np.zeros(len(field_df))
+            rot_deg = np.empty(0, dtype=np.float64)
 
-        # (no rotation on 3d unit sphere):
+        sig = self._detector_signature()
+        if self._packed_grid is None or self._packed_grid[0] != sig:
+            self._packed_grid = self._build_packed_grid(sig)
+
+        if self._packed_grid is not None:
+            (
+                _,
+                corners_x,
+                corners_y,
+                corner_offsets,
+                centers_x,
+                centers_y,
+                r2_arr,
+                true_areas,
+                cell_offsets,
+                cell_dets,
+                xmin,
+                xmax,
+                ymin,
+                ymax,
+                inv_dx,
+                inv_dy,
+                nx,
+                ny,
+            ) = self._packed_grid
+            use_edge_thresh = edge_thresh is not None
+            edge_thresh_rad = np.radians(edge_thresh / 3600.0) if use_edge_thresh else 0.0
+            detected_arr, det_id_arr, has_overlap = _apply_footprint_numba(
+                ra_deg,
+                dec_deg,
+                fieldra_deg,
+                fielddec_deg,
+                rot_deg,
+                has_rot,
+                corners_x,
+                corners_y,
+                corner_offsets,
+                centers_x,
+                centers_y,
+                r2_arr,
+                true_areas,
+                cell_offsets,
+                cell_dets,
+                xmin,
+                xmax,
+                ymin,
+                ymax,
+                inv_dx,
+                inv_dy,
+                nx,
+                ny,
+                1e-11,
+                use_edge_thresh,
+                edge_thresh_rad,
+            )
+            if not has_overlap:
+                return detected_arr, det_id_arr
+
+        # Fallback for overlapping or non-radian detectors
+        ra = np.deg2rad(ra_deg)
+        dec = np.deg2rad(dec_deg)
+        fieldra = np.deg2rad(fieldra_deg)
+        fielddec = np.deg2rad(fielddec_deg)
+        rotSkyPos = np.deg2rad(rot_deg) if has_rot else np.zeros(len(field_df), dtype=np.float64)
         points = np.array((radec_to_focal_plane(ra, dec, fieldra, fielddec, rotSkyPos)))
-        # x, y = radec_to_focal_plane(ra, dec, fieldra, fielddec, rotSkyPos)
-        # points = np.array((x, y))
 
         # check whether they land on any of the detectors
         detected = []
@@ -700,7 +1053,6 @@ class Footprint:
         for detector in self.detectors:
             stuff = detector.ison(points, edge_thresh=edge_thresh)
             detected.append(stuff)
-            # detectorId.append([detector.ID] * len(stuff))
             detectorId.append([i] * len(stuff))
             i += 1
 

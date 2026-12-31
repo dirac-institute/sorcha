@@ -1,7 +1,5 @@
 from dataclasses import dataclass
-from collections import defaultdict
-from csv import writer
-from io import StringIO
+import math
 
 import numpy as np
 import pandas as pd
@@ -129,8 +127,7 @@ def create_ephemeris(orbits_df, pointings_df, args, sconfigs):
     sim_dict = generate_simulations(ephem, gm_sun, gm_total, orbits_df, args)
     observatories = Observatory(args, sconfigs.auxiliary)
 
-    output = StringIO()
-    in_memory_csv = writer(output)
+    rows = []
 
     column_names = (
         "ObjID",
@@ -157,22 +154,54 @@ def create_ephemeris(orbits_df, pointings_df, args, sconfigs):
         "Obs_Sun_vz_km_s",
         "phase_deg",
     )
-    column_types = defaultdict(ObjID=str, FieldID=str).setdefault(float)
-    in_memory_csv.writerow(column_names)
-
-    # t_picket is the last time at which the sky positions of all the objects
-    # were calculated and placed into a healpix dictionary, i.e. the
-    # update_pixel_dict() function is called.  That calculation is redone at
-    # regular (tunable) intervals.
-    # Setting t_picket to 0 ensures that the function is called on the
-    # first run.
-
-    t_picket = 0.0
 
     verboselog("Generating ephemeris...")
 
+    # Pre-extract pointing columns as contiguous arrays to avoid per-row pandas Series overhead
+    field_ids = pointings_df["FieldID"].to_numpy()
+    mjd_tai_arr = pointings_df["observationMidpointMJD_TAI"].to_numpy(dtype=np.float64, copy=False)
+    field_jd_tdb_arr = pointings_df["fieldJD_TDB"].to_numpy(dtype=np.float64, copy=False)
+    field_ra_arr = pointings_df["fieldRA_deg"].to_numpy(dtype=np.float64, copy=False)
+    field_dec_arr = pointings_df["fieldDec_deg"].to_numpy(dtype=np.float64, copy=False)
+
+    visit_vectors = np.column_stack(
+        (
+            pointings_df["visit_vector_x"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["visit_vector_y"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["visit_vector_z"].to_numpy(dtype=np.float64, copy=False),
+        )
+    )
+    r_obs_arr = np.column_stack(
+        (
+            pointings_df["r_obs_x"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["r_obs_y"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["r_obs_z"].to_numpy(dtype=np.float64, copy=False),
+        )
+    )
+    v_obs_arr = np.column_stack(
+        (
+            pointings_df["v_obs_x"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["v_obs_y"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["v_obs_z"].to_numpy(dtype=np.float64, copy=False),
+        )
+    )
+    r_sun_arr = np.column_stack(
+        (
+            pointings_df["r_sun_x"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["r_sun_y"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["r_sun_z"].to_numpy(dtype=np.float64, copy=False),
+        )
+    )
+    v_sun_arr = np.column_stack(
+        (
+            pointings_df["v_sun_x"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["v_sun_y"].to_numpy(dtype=np.float64, copy=False),
+            pointings_df["v_sun_z"].to_numpy(dtype=np.float64, copy=False),
+        )
+    )
+
     pixdict = PixelDict(
-        pointings_df["fieldJD_TDB"].iloc[0],
+        float(field_jd_tdb_arr[0]),
         sim_dict,
         ephem,
         obsCode,
@@ -181,48 +210,89 @@ def create_ephemeris(orbits_df, pointings_df, args, sconfigs):
         nside,
         n_sub_intervals=n_sub_intervals,
     )
-    for _, pointing in pointings_df.iterrows():
-        mjd_tai = float(pointing["observationMidpointMJD_TAI"])
 
-        # If the observation time is too far from the
-        # time of the last set of ballpark sky position,
-        # compute a new set
+    jd_ref = ephem.jd_ref
+    rad2deg = 180.0 / math.pi
+    cos_fov_buffer = math.cos(ang_fov_buffer * (math.pi / 180.0))
+    n_pointings = len(field_jd_tdb_arr)
+
+    for idx in range(n_pointings):
+        jd_tdb = float(field_jd_tdb_arr[idx])
+        visit_vector = visit_vectors[idx]
 
         desigs = pixdict.get_designations(
-            pointing["fieldJD_TDB"], pointing["fieldRA_deg"], pointing["fieldDec_deg"], ang_fov
+            jd_tdb,
+            float(field_ra_arr[idx]),
+            float(field_dec_arr[idx]),
+            ang_fov,
+            visit_vector=visit_vector,
         )
-        unit_vectors = pixdict.interpolate_unit_vectors(desigs, pointing["fieldJD_TDB"])
-        visit_vector = get_vec(pointing, "visit_vector")
-        r_obs = get_vec(pointing, "r_obs")
+        if not desigs:
+            continue
+
+        unit_vectors = pixdict.interpolate_unit_vectors(desigs, jd_tdb)
+        mjd_tai = float(mjd_tai_arr[idx])
+        r_obs = r_obs_arr[idx]
+        vx, vy, vz = float(visit_vector[0]), float(visit_vector[1]), float(visit_vector[2])
+        t_rel = jd_tdb - jd_ref
 
         for k, uv in unit_vectors.items():
-            ephem_geom_params = EphemerisGeometryParameters()
-            ephem_geom_params.obj_id = k
-            ephem_geom_params.mjd_tai = mjd_tai
+            ux, uy, uz = float(uv[0]), float(uv[1]), float(uv[2])
+            uv_norm = math.sqrt(ux * ux + uy * uy + uz * uz)
+            if uv_norm == 0.0:
+                continue
+            cos_ang = (ux * vx + uy * vy + uz * vz) / uv_norm
+            if cos_ang > cos_fov_buffer:
+                v = sim_dict[k]
+                sim, ex = v["sim"], v["ex"]
+                rho, rho_mag, _, r_ast, v_ast = integrate_light_time(sim, ex, t_rel, r_obs, lt0=0.01)
+                rhx = float(rho[0]) / rho_mag
+                rhy = float(rho[1]) / rho_mag
+                rhz = float(rho[2]) / rho_mag
 
-            v = sim_dict[k]
-            sim, ex = v["sim"], v["ex"]
-            uv /= np.linalg.norm(uv)
-            ang = np.arccos(np.dot(uv, visit_vector)) * 180 / np.pi
-            if ang < ang_fov_buffer:
-                (
-                    ephem_geom_params.rho,
-                    ephem_geom_params.rho_mag,
-                    _,
-                    ephem_geom_params.r_ast,
-                    ephem_geom_params.v_ast,
-                ) = integrate_light_time(sim, ex, pointing["fieldJD_TDB"] - ephem.jd_ref, r_obs, lt0=0.01)
-                ephem_geom_params.rho_hat = ephem_geom_params.rho / ephem_geom_params.rho_mag
-
-                ang_from_center = 180 / np.pi * np.arccos(np.dot(ephem_geom_params.rho_hat, visit_vector))
-                if ang_from_center < ang_fov_buffer:
-                    out_tuple = calculate_rates_and_geometry(pointing, ephem_geom_params)
-                    in_memory_csv.writerow(out_tuple)
+                dot_c = rhx * vx + rhy * vy + rhz * vz
+                if dot_c > 1.0:
+                    dot_c = 1.0
+                elif dot_c < -1.0:
+                    dot_c = -1.0
+                if math.acos(dot_c) * rad2deg < ang_fov_buffer:
+                    out_tuple = _calculate_rates_and_geometry_fast(
+                        k,
+                        field_ids[idx],
+                        mjd_tai,
+                        jd_tdb,
+                        rho,
+                        rho_mag,
+                        rhx,
+                        rhy,
+                        rhz,
+                        r_ast,
+                        v_ast,
+                        r_sun_arr[idx],
+                        r_obs,
+                        v_sun_arr[idx],
+                        v_obs_arr[idx],
+                    )
+                    rows.append(out_tuple)
 
     verboselog("Ephemeris generated.")
-    # reset to the beginning of the in-memory CSV
-    output.seek(0)
-    ephemeris_df = pd.read_csv(output, dtype=column_types)
+    if rows:
+        ephemeris_df = pd.DataFrame.from_records(rows, columns=column_names)
+        for col in column_names[2:]:
+            ephemeris_df[col] = ephemeris_df[col].astype(np.float64, copy=False)
+    else:
+        ephemeris_df = pd.DataFrame(
+            {
+                col: pd.Series(
+                    dtype=(
+                        "string"
+                        if col == "ObjID"
+                        else (pointings_df["FieldID"].dtype if col == "FieldID" else np.float64)
+                    )
+                )
+                for col in column_names
+            }
+        )
 
     # if the user has defined an output file name for the ephemeris results, write out to that file
     if ephemeris_csv_filename:
@@ -266,6 +336,121 @@ def get_residual_vectors(v1):
     A = np.array((-y, x, 0.0)) / cosd
     D = np.array((-z * x / cosd, -z * y / cosd, cosd))
     return A, D
+
+
+def _calculate_rates_and_geometry_fast(
+    obj_id,
+    field_id,
+    mjd_tai,
+    field_jd_tdb,
+    rho,
+    rho_mag,
+    rhx,
+    rhy,
+    rhz,
+    r_ast,
+    v_ast,
+    r_sun,
+    r_obs,
+    v_sun,
+    v_obs,
+):
+    """Scalar fast path for calculate_rates_and_geometry avoiding pandas Series lookups and temp arrays."""
+    rad2deg = 180.0 / math.pi
+
+    rx, ry, rz = float(rho[0]), float(rho[1]), float(rho[2])
+    rax, ray, raz = float(r_ast[0]), float(r_ast[1]), float(r_ast[2])
+    vax, vay, vaz = float(v_ast[0]), float(v_ast[1]), float(v_ast[2])
+    rsx, rsy, rsz = float(r_sun[0]), float(r_sun[1]), float(r_sun[2])
+    rox, roy, roz = float(r_obs[0]), float(r_obs[1]), float(r_obs[2])
+    vsx, vsy, vsz = float(v_sun[0]), float(v_sun[1]), float(v_sun[2])
+    vox, voy, voz = float(v_obs[0]), float(v_obs[1]), float(v_obs[2])
+
+    ra0 = (rad2deg * math.atan2(rhy, rhx)) % 360
+    if rhz > 1.0:
+        rhz = 1.0
+    elif rhz < -1.0:
+        rhz = -1.0
+    dec0 = rad2deg * math.asin(rhz)
+
+    drx = vax - vox
+    dry = vay - voy
+    drz = vaz - voz
+    drho_magdt = (1 / rho_mag) * (rx * drx + ry * dry + rz * drz)
+    ddeltatdt = drho_magdt / SPEED_OF_LIGHT
+    drx = vax * (1 - ddeltatdt) - vox
+    dry = vay * (1 - ddeltatdt) - voy
+    drz = vaz * (1 - ddeltatdt) - voz
+
+    cosd = math.sqrt(1 - rhz * rhz)
+    if cosd == 0.0:
+        ax = ay = dx = dy = math.nan
+    else:
+        ax = -rhy / cosd
+        ay = rhx / cosd
+        dx = -rhz * rhx / cosd
+        dy = -rhz * rhy / cosd
+    dz = cosd
+
+    drhx = drx / rho_mag - drho_magdt * rhx / rho_mag
+    drhy = dry / rho_mag - drho_magdt * rhy / rho_mag
+    drhz = drz / rho_mag - drho_magdt * rhz / rho_mag
+
+    dradt = ax * drhx + ay * drhy
+    ddecdt = dx * drhx + dy * drhy + dz * drhz
+
+    rasx = rax - rsx
+    rasy = ray - rsy
+    rasz = raz - rsz
+    vasx = vax - vsx
+    vasy = vay - vsy
+    vasz = vaz - vsz
+    raox = rax - rox
+    raoy = ray - roy
+    raoz = raz - roz
+
+    dot_phase = (rasx * raox + rasy * raoy + rasz * raoz) / (
+        math.sqrt(rasx * rasx + rasy * rasy + rasz * rasz)
+        * math.sqrt(raox * raox + raoy * raoy + raoz * raoz)
+    )
+    if dot_phase > 1.0:
+        dot_phase = 1.0
+    elif dot_phase < -1.0:
+        dot_phase = -1.0
+    phase_angle = math.acos(dot_phase)
+
+    obsx = rox - rsx
+    obsy = roy - rsy
+    obsz = roz - rsz
+    dobsx = vox - vsx
+    dobsy = voy - vsy
+    dobsz = voz - vsz
+
+    return (
+        obj_id,
+        field_id,
+        mjd_tai,
+        field_jd_tdb,
+        rho_mag * AU_KM,
+        drho_magdt * AU_KM / (24 * 60 * 60),
+        ra0,
+        dradt * 180 / math.pi,
+        dec0,
+        ddecdt * 180 / math.pi,
+        rasx * AU_KM,
+        rasy * AU_KM,
+        rasz * AU_KM,
+        vasx * AU_KM / (24 * 60 * 60),
+        vasy * AU_KM / (24 * 60 * 60),
+        vasz * AU_KM / (24 * 60 * 60),
+        obsx * AU_KM,
+        obsy * AU_KM,
+        obsz * AU_KM,
+        dobsx * AU_KM / (24 * 60 * 60),
+        dobsy * AU_KM / (24 * 60 * 60),
+        dobsz * AU_KM / (24 * 60 * 60),
+        phase_angle * 180 / math.pi,
+    )
 
 
 def calculate_rates_and_geometry(pointing: pd.DataFrame, ephem_geom_params: EphemerisGeometryParameters):

@@ -1,4 +1,3 @@
-from functools import partial
 import spiceypy as spice
 from assist import Ephem
 from . import simulation_parsing as sp
@@ -222,26 +221,31 @@ def precompute_pointing_information(pointings_df, args, sconfigs):
     pointings_df["visit_vector_y"] = vectors[:, 1]
     pointings_df["visit_vector_z"] = vectors[:, 2]
 
-    # use pandas `apply` (even though it's slow) instead of looping over the df in a for loop
-    pointings_df["fieldJD_TDB"] = pointings_df.apply(
-        lambda row: mjd_tai_to_epoch(row["observationMidpointMJD_TAI"]), axis=1
-    )
-    et = (pointings_df["fieldJD_TDB"] - spice.j2000()) * 24 * 60 * 60
+    # Convert MJD TAI to JD TDB directly without per-row pandas Series apply overhead
+    mjd_tai_vals = pointings_df["observationMidpointMJD_TAI"].to_numpy(dtype=np.float64, copy=False)
+    j2000_jd = spice.j2000()
+    tdt_offset = 32.184 / (24 * 60 * 60)
+    n_pointings = len(mjd_tai_vals)
+    field_jd_tdb = np.empty(n_pointings, dtype=np.float64)
+    str2et = spice.str2et
+    for idx in range(n_pointings):
+        jd = mjd_tai_vals[idx] + 2400000.5 + tdt_offset
+        field_jd_tdb[idx] = j2000_jd + str2et("JD %lf TDT" % jd) / (24 * 60 * 60)
+    pointings_df["fieldJD_TDB"] = field_jd_tdb
+    et = (field_jd_tdb - j2000_jd) * (24 * 60 * 60)
 
-    # create a partial function since most params don't change, and it makes the lambda easier to read
-    partial_get_hp_neighbors = partial(
-        get_hp_neighbors,
-        search_radius=sconfigs.simulation.ar_ang_fov + sconfigs.simulation.ar_fov_buffer,
-        nside=2**sconfigs.simulation.ar_healpix_order,
-        nested=True,
-    )
+    # Precompute invariants once outside the loop
+    et_1962 = str2et("1962-Jan-20")
+    obs_vec = np.asarray(observatories.ObservatoryXYZ[obsCode], dtype=np.float64)
 
     # create empty arrays for observatory position and velocity to be filled in
-    r_obs = np.empty((len(pointings_df), 3))
-    v_obs = np.empty((len(pointings_df), 3))
+    r_obs = np.empty((n_pointings, 3))
+    v_obs = np.empty((n_pointings, 3))
 
-    for idx, et_i in enumerate(et):
-        r_obs[idx], v_obs[idx] = barycentricObservatoryRates(et_i, obsCode, observatories=observatories)
+    for idx in range(n_pointings):
+        r_obs[idx], v_obs[idx] = barycentricObservatoryRates(
+            et[idx], obsCode, observatories=observatories, et_1962=et_1962, obs_vec=obs_vec
+        )
 
     r_obs /= AU_KM  # convert to au
     v_obs *= (24 * 60 * 60) / AU_KM  # convert to au/day
@@ -254,13 +258,18 @@ def precompute_pointing_information(pointings_df, args, sconfigs):
     pointings_df["v_obs_z"] = v_obs[:, 2]
 
     # create empty arrays for sun position and velocity to be filled in
-    r_sun = np.empty((len(pointings_df), 3))
-    v_sun = np.empty((len(pointings_df), 3))
-    time_offsets = pointings_df["fieldJD_TDB"] - ephem.jd_ref
-    for idx, time_offset_i in enumerate(time_offsets):
-        sun = ephem.get_particle("Sun", time_offset_i)
-        r_sun[idx] = np.array((sun.x, sun.y, sun.z))
-        v_sun[idx] = np.array((sun.vx, sun.vy, sun.vz))
+    r_sun = np.empty((n_pointings, 3))
+    v_sun = np.empty((n_pointings, 3))
+    time_offsets = field_jd_tdb - ephem.jd_ref
+    get_particle = ephem.get_particle
+    for idx in range(n_pointings):
+        sun = get_particle("Sun", time_offsets[idx])
+        r_sun[idx, 0] = sun.x
+        r_sun[idx, 1] = sun.y
+        r_sun[idx, 2] = sun.z
+        v_sun[idx, 0] = sun.vx
+        v_sun[idx, 1] = sun.vy
+        v_sun[idx, 2] = sun.vz
 
     pointings_df["r_sun_x"] = r_sun[:, 0]
     pointings_df["r_sun_y"] = r_sun[:, 1]
