@@ -8,6 +8,34 @@ from sorcha.ephemeris.simulation_geometry import *
 from sorcha.ephemeris.simulation_constants import *
 
 
+@numba.njit(cache=True)
+def _extract_unique_pixels_per_object(all_pix):
+    """Extract unique pixels visited by each object without per-object Python set/list conversions.
+
+    Returns (offsets, flat_unique_pix) where object i's unique pixels are
+    flat_unique_pix[offsets[i]:offsets[i+1]].
+    """
+    n_obj, n_sub = all_pix.shape
+    offsets = np.empty(n_obj + 1, dtype=np.int64)
+    flat_pix = np.empty(n_obj * n_sub, dtype=np.int64)
+    out_pos = 0
+    offsets[0] = 0
+    for i in range(n_obj):
+        row_start = out_pos
+        for j in range(n_sub):
+            p = all_pix[i, j]
+            found = False
+            for k in range(row_start, out_pos):
+                if flat_pix[k] == p:
+                    found = True
+                    break
+            if not found:
+                flat_pix[out_pos] = p
+                out_pos += 1
+        offsets[i + 1] = out_pos
+    return offsets, flat_pix[:out_pos]
+
+
 @numba.njit(fastmath=True)
 def lagrange3(t0, t1, t2, t):
     """Calculate the coefficients for
@@ -114,6 +142,10 @@ class PixelDict:
         # Initialize the dictionary of positions
 
         self.pixel_dict = defaultdict(list)
+
+        # Precompute Lagrange interpolation factors for the symmetric picket grid [-1, 0, 1].
+        # Since tm = t0 - picket_interval and tp = t0 + picket_interval, these weights are invariant.
+        self._interp_factors = self.get_interp_factors(-1.0, 0.0, 1.0, self.n_sub_intervals)
 
         self.rho_hat_m_dict = self.get_all_object_unit_vectors(self.r_obs_m, self.tm)
         self.rho_hat_0_dict = self.get_all_object_unit_vectors(self.r_obs_0, self.t0)
@@ -243,19 +275,19 @@ class PixelDict:
         # called properly
         self.update_pickets(jd_tdb)
 
+        if not desigs:
+            return {}
+
         Lm, L0, Lp = lagrange3(self.tm, self.t0, self.tp, jd_tdb)
 
         unit_vector_dict = {}
+        rho_m_dict = self.rho_hat_m_dict
+        rho_0_dict = self.rho_hat_0_dict
+        rho_p_dict = self.rho_hat_p_dict
 
         for k in desigs:
-            rho_hat_m = self.rho_hat_m_dict[k]
-            rho_hat_0 = self.rho_hat_0_dict[k]
-            rho_hat_p = self.rho_hat_p_dict[k]
-
-            # Interpolate the unit vectors over a finer sampled set of times
-            vec = rho_hat_m * Lm + rho_hat_0 * L0 + rho_hat_p * Lp
-
-            unit_vector_dict[k] = vec
+            # Interpolate the unit vectors at target time
+            unit_vector_dict[k] = rho_m_dict[k] * Lm + rho_0_dict[k] * L0 + rho_p_dict[k] * Lp
 
         return unit_vector_dict
 
@@ -263,29 +295,55 @@ class PixelDict:
         """
         Computes the healpix pixels traversed by all the objects during between times tm and tp
         """
-        # These don't need to be recomputed, if the interval stays the same
-        Lm, L0, Lp = self.get_interp_factors(self.tm, self.t0, self.tp, self.n_sub_intervals)
+        Lm, L0, Lp = self._interp_factors
 
         self.pixel_dict = defaultdict(list)
+        keys = list(self.sim_dict.keys())
+        n_obj = len(keys)
+        if n_obj == 0:
+            return
 
-        for k, v in self.sim_dict.items():
-            rho_hat_m = self.rho_hat_m_dict[k]
-            rho_hat_0 = self.rho_hat_0_dict[k]
-            rho_hat_p = self.rho_hat_p_dict[k]
+        rho_m_dict = self.rho_hat_m_dict
+        rho_0_dict = self.rho_hat_0_dict
+        rho_p_dict = self.rho_hat_p_dict
 
-            # Interpolate the unit vectors over a finer sampled set of times
-            vec = rho_hat_m * Lm + rho_hat_0 * L0 + rho_hat_p * Lp
+        # Stack unit vectors to (n_obj, 3) for vectorized interpolation and single batched healpy call
+        rho_m = np.empty((n_obj, 3), dtype=np.float64)
+        rho_0 = np.empty((n_obj, 3), dtype=np.float64)
+        rho_p = np.empty((n_obj, 3), dtype=np.float64)
+        for idx, k in enumerate(keys):
+            rho_m[idx] = rho_m_dict[k]
+            rho_0[idx] = rho_0_dict[k]
+            rho_p[idx] = rho_p_dict[k]
 
-            # Find the healpix locations
-            pixels = hp.vec2pix(self.nside, vec[:, 0], vec[:, 1], vec[:, 2], nest=self.nested)
-            pixels = list(set(pixels))
+        # Shape: (n_obj, n_sub_intervals, 3)
+        vec = rho_m[:, np.newaxis, :] * Lm + rho_0[:, np.newaxis, :] * L0 + rho_p[:, np.newaxis, :] * Lp
 
-            # Add the neighboring pixels
-            pixels = set(hp.get_all_neighbours(self.nside, pixels, nest=self.nested).flatten())
+        # Single batched healpy vec2pix call for all objects and sub-intervals
+        all_pix = hp.vec2pix(self.nside, vec[:, :, 0], vec[:, :, 1], vec[:, :, 2], nest=self.nested)
 
-            # Add the pixels that the object traverse, and the neighbors, to the pixel_dict
-            for pix in pixels:
-                self.pixel_dict[pix].append(k)
+        # Extract per-object unique pixels in Numba (typically 1-2 pixels per object vs 101 sub-intervals)
+        offsets, flat_pix = _extract_unique_pixels_per_object(all_pix)
+
+        # Deduplicate pixels across all objects and compute all neighbours in one batched healpy call
+        unique_pix = np.unique(flat_pix)
+        neigh = hp.get_all_neighbours(self.nside, unique_pix, nest=self.nested)  # shape (8, n_unique)
+        pix_to_neigh = {int(p): tuple(dict.fromkeys(neigh[:, i].tolist())) for i, p in enumerate(unique_pix)}
+
+        pixel_dict = self.pixel_dict
+        flat_list = flat_pix.tolist()
+        for idx, k in enumerate(keys):
+            s = offsets[idx]
+            e = offsets[idx + 1]
+            if e - s == 1:
+                for pix in pix_to_neigh[flat_list[s]]:
+                    pixel_dict[pix].append(k)
+            else:
+                expanded = set()
+                for pos in range(s, e):
+                    expanded.update(pix_to_neigh[flat_list[pos]])
+                for pix in expanded:
+                    pixel_dict[pix].append(k)
 
     def update_pickets(self, jd_tdb):
         """
@@ -350,7 +408,7 @@ class PixelDict:
         else:
             pass
 
-    def get_designations(self, jd_tdb, ra, dec, ang_fov):
+    def get_designations(self, jd_tdb, ra, dec, ang_fov, visit_vector=None):
         """
         Get the object designations that are within an angular radius of a topocentric unit vector at a
         given time.
@@ -365,18 +423,28 @@ class PixelDict:
             declination (degrees)
         ang_fov: float
             Field of view radius
+        visit_vector: array-like (3,), optional
+            Precomputed unit vector for (ra, dec). If provided, avoids recomputing ang2vec.
         Returns
         -------
-        desigs : list
-            List of designations
+        desigs : set
+            Set of designations
         """
         # Update the table of unit vectors if needed.
         self.update_pickets(jd_tdb)
 
-        pixels = get_hp_neighbors(ra, dec, ang_fov, nside=self.nside, nested=self.nested)
+        if visit_vector is not None:
+            pixels = hp.query_disc(
+                self.nside, visit_vector, ang_fov * (np.pi / 180.0), nest=self.nested, inclusive=True
+            )
+        else:
+            pixels = get_hp_neighbors(ra, dec, ang_fov, nside=self.nside, nested=self.nested)
 
         desigs = set()
+        pixel_dict_get = self.pixel_dict.get
         for pix in pixels:
-            desigs.update(self.pixel_dict[pix])
+            objs = pixel_dict_get(int(pix))
+            if objs:
+                desigs.update(objs)
 
         return desigs

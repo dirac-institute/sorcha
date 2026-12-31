@@ -1,3 +1,4 @@
+import math
 import healpy as hp
 import numpy as np
 from sorcha.ephemeris.simulation_constants import (
@@ -79,13 +80,24 @@ def integrate_light_time(sim, ex, t, r_obs, lt0=0, iter=3, speed_of_light=SPEED_
         Object velocity at t-lt
     """
     lt = lt0
-    for i in range(iter):
+    rx = float(r_obs[0])
+    ry = float(r_obs[1])
+    rz = float(r_obs[2])
+    # Use REBOUND's internal _particles pointer when available to avoid per-iteration proxy overhead
+    p0_ptr = getattr(sim, "_particles", None)
+    if p0_ptr is None:
+        p0_ptr = sim.particles
+    for _ in range(iter):
         ex.integrate_or_interpolate(t - lt)
-        target = np.array(sim.particles[0].xyz)
-        vtarget = np.array(sim.particles[0].vxyz)
-        rho = target - r_obs
-        rho_mag = np.linalg.norm(rho)
+        p0 = p0_ptr[0]
+        dx = p0.x - rx
+        dy = p0.y - ry
+        dz = p0.z - rz
+        rho_mag = math.sqrt(dx * dx + dy * dy + dz * dz)
         lt = rho_mag / speed_of_light
+    target = np.array((p0.x, p0.y, p0.z), dtype=np.float64)
+    vtarget = np.array((p0.vx, p0.vy, p0.vz), dtype=np.float64)
+    rho = np.array((dx, dy, dz), dtype=np.float64)
     # Compute a second value to get rates (need v_obs)
     return rho, rho_mag, lt, target, vtarget
 
@@ -165,7 +177,9 @@ def vec2ra_dec(vec):
     return ra, dec
 
 
-def barycentricObservatoryRates(et, obsCode, observatories, Rearth=RADIUS_EARTH_KM, delta_et=10):
+def barycentricObservatoryRates(
+    et, obsCode, observatories, Rearth=RADIUS_EARTH_KM, delta_et=10, et_1962=None, obs_vec=None
+):
     """
     Computes the position and rate of motion for the observatory in barycentric coordinates
 
@@ -181,6 +195,10 @@ def barycentricObservatoryRates(et, obsCode, observatories, Rearth=RADIUS_EARTH_
         Radius of the Earth units[km]
     delta_et: float, default=10
         Difference in ephemeris time (in seconds) to derive the rotation matrix from the fixed Earth equatorial frame to J2000
+    et_1962: float, optional
+        Precomputed SPICE ephemeris time for "1962-Jan-20" to avoid repeated string parsing.
+    obs_vec: array (3,), optional
+        Precomputed geocentric unit observatory vector.
     Returns
     -------
      : array
@@ -195,22 +213,18 @@ def barycentricObservatoryRates(et, obsCode, observatories, Rearth=RADIUS_EARTH_
     pos = posvel[0:3]
     vel = posvel[3:6]
     # Get the matrix that rotates from the Earth's equatorial body fixed frame to the J2000 equatorial frame.
-    # We don't need to compute this repeatedly
-    et_1962 = spice.str2et("1962-Jan-20")
-    if et >= et_1962:
-        m = spice.pxform("ITRF93", "J2000", et)
-        mp = spice.pxform("ITRF93", "J2000", et + delta_et)
-        mm = spice.pxform("ITRF93", "J2000", et - delta_et)
-    else:
-        m = spice.pxform("IAU_EARTH", "J2000", et)
-        mp = spice.pxform("IAU_EARTH", "J2000", et + delta_et)
-        mm = spice.pxform("IAU_EARTH", "J2000", et - delta_et)
+    if et_1962 is None:
+        et_1962 = spice.str2et("1962-Jan-20")
+    frame = "ITRF93" if et >= et_1962 else "IAU_EARTH"
+    m = spice.pxform(frame, "J2000", et)
+    mp = spice.pxform(frame, "J2000", et + delta_et)
+    mm = spice.pxform(frame, "J2000", et - delta_et)
     # Get the MPC's unit vector from the geocenter to
     # the observatory
-    obsVec = observatories.ObservatoryXYZ[obsCode]
-    obsVec = np.array(obsVec)
+    if obs_vec is None:
+        obs_vec = np.asarray(observatories.ObservatoryXYZ[obsCode], dtype=np.float64)
     # Carry out the rotation and scale
-    mVec = np.dot(m, obsVec) * Rearth
-    mVecp = np.dot(mp, obsVec) * Rearth
-    mVecm = np.dot(mm, obsVec) * Rearth
+    mVec = np.dot(m, obs_vec) * Rearth
+    mVecp = np.dot(mp, obs_vec) * Rearth
+    mVecm = np.dot(mm, obs_vec) * Rearth
     return pos + mVec, vel + (mVecp - mVecm) / (2 * delta_et)
